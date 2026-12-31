@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>AR DRONE COVER</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+html,body{width:100%;height:100%;overflow:hidden;background:#061224;color:#eaf6ff;font-family:system-ui,sans-serif;touch-action:none}
+video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+video{display:none}
+html.xr,html.xr body,html.xr canvas{background:transparent}
+.bar{position:fixed;left:0;right:0;display:flex;gap:12px;align-items:center;justify-content:space-between;pointer-events:none;font-weight:700;text-shadow:0 1px 4px #000}
+#top{top:0;padding:calc(10px + env(safe-area-inset-top)) 16px 10px;font-variant-numeric:tabular-nums}
+#bottom{bottom:0;padding:10px 16px calc(12px + env(safe-area-inset-bottom))}
+#hpbox{flex:1;min-width:0;max-width:360px}
+.track{height:10px;background:#0009;border:1px solid #fff8;margin-top:3px}
+#sh{height:100%;background:#4db8ff}
+#hp{height:100%;background:#fff}
+#bottom{flex-direction:column;align-items:stretch;gap:8px}
+#stop{align-self:center;min-width:70%;padding:16px;touch-action:none}
+#stop.held{background:#4db8ff}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+.row button{flex:1;min-width:0;padding:16px 2px;font-size:12px;touch-action:none}
+#q,#z{color:#fff;text-shadow:0 1px 3px #000}
+fieldset{border:1px solid #789;padding:10px;display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
+#ammo{font-size:28px;white-space:nowrap}
+button{pointer-events:auto;font:700 16px system-ui,sans-serif;background:#ffb52e;color:#1a1000;border:0;border-radius:6px;padding:14px 18px;cursor:pointer;white-space:nowrap;text-shadow:none}
+#screen{position:fixed;inset:0;display:flex;flex-direction:column;overflow:auto;padding:24px;background:#061224e6;text-align:center}
+#box{margin:auto;max-width:420px;display:flex;flex-direction:column;gap:14px;align-items:center;line-height:1.6}
+h1{font-size:clamp(28px,9vw,48px);line-height:1.1;color:#ffb52e}
+</style>
+</head>
+<body>
+<video id="video" playsinline muted autoplay></video>
+<canvas id="cv"></canvas>
+<div class="bar" id="top"><span id="left"></span><span id="ring"></span><span id="kills"></span></div>
+<div class="bar" id="bottom">
+  <button id="stop">止まる（押している間）</button>
+  <div class="row"><div id="hpbox"><span id="shtext"></span><div class="track"><div id="sh"></div></div><div class="track"><div id="hp"></div></div></div><span id="ammo"></span></div>
+  <div class="row"><button id="q"></button><button id="crouch">しゃがむ</button><button id="home">原点<br>リセット</button><button id="reload">リロード</button><button id="z"></button></div>
+</div>
+<div id="screen"><div id="box">
+  <h1 id="title">AR DRONE COVER</h1>
+  <p id="msg">歩くときは、何もない安全な場所で遊び、走らないでください。</p>
+  <fieldset><legend>敵の数</legend>
+    <label><input type="radio" name="size" value="6">6体</label>
+    <label><input type="radio" name="size" value="10" checked>10体</label>
+    <label><input type="radio" name="size" value="14">14体</label>
+  </fieldset>
+  <p><small>スマホ：向けて狙う、タップ射撃、歩いて移動（後ろ歩きの前に「歩き」ボタンを切替）か自動前進、下げるか「しゃがむ」で隠れる<br>PC：W/Sで移動（自動前進ではSpaceで停止）、C（切替）かCtrl（長押し）でしゃがむ、マウス視点<br>Q：EMP　Z/X：砲撃　R：リロード</small></p>
+  <fieldset><legend>移動方式</legend>
+    <label><input type="radio" name="mv" value="xr" disabled>AR追跡（前後左右）</label>
+    <label><input type="radio" name="mv" value="walk" checked>歩いて移動</label>
+    <label><input type="radio" name="mv" value="auto">自動前進</label>
+  </fieldset>
+  <button id="start">ゲーム開始</button>
+  <p id="camnote" role="status"></p>
+</div></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), g = cv.getContext('2d'), video = $('video');
+const MAG = 18, RELOAD = 1.2;
+let W = 0, H = 0, F = 1, audio = null, camOn = false, gyroOn = false, gyroZero = null;
+const view = {gy:0, gp:0, dy:0, dp:0, turn:0};
+let S = freshState('title');
+
+function freshState(mode) {
+  const a = Math.random() * 6.28;
+  return {mode, t:0, kills:0, hp:100, sh:100, ammo:MAG, reload:0, cd:0, ult:0, strike:0, scan:0, edge:0, edgeWarn:0,
+    px:0, pz:0, cx:0, cz:0, tx:Math.cos(a)*2, tz:Math.sin(a)*2, r:7.2, out:false, crouch:false, seen:0, total:10, made:0, spawnT:3,
+    boxes:[], enemies:[], parts:[], pops:[], logs:[], blasts:[], shots:[], flash:0, kick:0, hurt:0, hit:0, note:0};
+}
+
+function resize() {
+  const d = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * d; cv.height = H * d;
+  g.setTransform(d, 0, 0, d, 0, 0);
+  F = Math.max(W, H) * 0.7;
+}
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+const yaw = () => view.gy + view.dy + view.turn;
+const pitch = () => Math.max(-1.4, Math.min(1.4, view.gp + view.dp));
+/* 音 */
+function tone(type, from, to, dur, vol) {
+  if (!audio) return;
+  try {
+    const t = audio.currentTime, o = audio.createOscillator(), v = audio.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(from, t);
+    o.frequency.exponentialRampToValueAtTime(to, t + dur);
+    v.gain.setValueAtTime(vol, t);
+    v.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(v); v.connect(audio.destination);
+    o.start(t); o.stop(t + dur);
+  } catch (e) {}
+}
+const sfx = {
+  shot: () => { tone('sawtooth', 900, 60, 0.12, 0.25); tone('square', 180, 40, 0.09, 0.2); },
+  hit: () => tone('square', 1400, 500, 0.08, 0.18),
+  boom: () => tone('sawtooth', 220, 30, 0.35, 0.3),
+  reload: () => { tone('triangle', 300, 600, 0.15, 0.25); setTimeout(() => tone('triangle', 600, 900, 0.1, 0.25), 200); },
+  empty: () => tone('square', 120, 90, 0.05, 0.15),
+  hurt: () => tone('sine', 160, 40, 0.4, 0.5)
+};
+const buzz = p => { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} };
+
+/* WebXR（ARCore）：端末の実位置と向きをそのままゲームに反映する */
+let XR = null;
+function xrBasis(pose) {
+  const m = pose.transform.matrix, p = pose.transform.position, a = XR.yaw0;
+  const rot = (x, z) => [x * Math.cos(a) - z * Math.sin(a), x * Math.sin(a) + z * Math.cos(a)];
+  /* XRは-Zが前なのでzを反転してから、原点の向きに合わせる */
+  const vec = (x, y, z) => { const [u, w] = rot(x, -z); return [u, y, w]; };
+  return {R: vec(m[0], m[1], m[2]), U: vec(m[4], m[5], m[6]), Fw: vec(-m[8], -m[9], -m[10]), pos: rot(p.x - XR.ox, -(p.z - XR.oz)), y: p.y};
+}
+function xrApply(pose) {
+  if (XR.reset) {
+    const m = pose.transform.matrix, p = pose.transform.position;
+    XR.ox = p.x; XR.oz = p.z; XR.yaw0 = Math.atan2(-m[8], m[10]); XR.base = p.y; XR.reset = false;
+  }
+  const b = xrBasis(pose), P = pose.views[0].projectionMatrix;
+  XR.R = b.R; XR.U = b.U; XR.Fw = b.Fw;
+  XR.fx = P[0] * W / 2; XR.fy = P[5] * H / 2; XR.cx = W / 2 * (1 - P[8]); XR.cy = H / 2 * (1 + P[9]);
+  F = XR.fy;
+  XR.y = clamp(STAND + b.y - XR.base, 0.3, 2);
+  view.gy = Math.atan2(b.Fw[0], b.Fw[2]); view.gp = Math.asin(clamp(b.Fw[1], -1, 1));
+  view.dy = view.dp = view.turn = 0;
+  S.px = b.pos[0]; S.pz = b.pos[1];
+  S.crouch = S.duck || XR.y < 1.1;
+  if (Math.abs(S.px) > HALF || Math.abs(S.pz) > HALF) S.edgeWarn = 0.3;
+}
+function xrLeft() {
+  XR = null; document.documentElement.classList.remove('xr'); resize();
+  if (S.mode === 'play') end(false);
+  $('title').textContent = 'AR終了'; $('start').textContent = 'もう一度開始'; $('start').disabled = false;
+}
+async function startXR() {
+  const session = await navigator.xr.requestSession('immersive-ar',
+    {requiredFeatures: ['dom-overlay', 'local-floor'], domOverlay: {root: document.body}});
+  try {
+    if (video.srcObject) { video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; }
+    video.style.display = 'none'; camOn = false; camNote = '';
+    const gl = document.createElement('canvas').getContext('webgl', {xrCompatible: true});
+    await gl.makeXRCompatible();
+    session.updateRenderState({baseLayer: new XRWebGLLayer(session, gl)});
+    const space = await session.requestReferenceSpace('local-floor');
+    XR = {session, reset: true, ox: 0, oz: 0, yaw0: 0, base: STAND, y: STAND, R: [1,0,0], U: [0,1,0], Fw: [0,0,1], fx: F, fy: F, cx: W/2, cy: H/2, lost: false};
+    document.documentElement.classList.add('xr');
+    session.addEventListener('end', xrLeft);
+    let prev = 0;
+    const frame = (ms, f) => {
+      if (!XR) return;
+      session.requestAnimationFrame(frame);
+      const layer = session.renderState.baseLayer;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      const pose = f.getViewerPose(space), dt = Math.min(0.05, (ms - prev) / 1000 || 0); prev = ms;
+      XR.lost = !pose;
+      /* 追跡が切れている間はゲームを止める */
+      if (pose) { xrApply(pose); update(dt); }
+      draw(ms / 1000);
+    };
+    session.requestAnimationFrame(frame);
+  } catch (e) { session.end(); throw e; }
+}
+
+/* 進行 */
+const HALF = 5, STAND = 1.5, LOW = 0.8;
+const keys = {};
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const eye = () => [S.px, XR ? (S.duck ? Math.min(LOW, XR.y) : XR.y) : S.crouch ? LOW : STAND, S.pz];
+const epos = e => [e.x, e.y, e.z];
+/* 線分と箱の交差（3Dスラブ法）。撃つ側・撃たれる側で同じ判定を使う */
+function segBox(a, b, o) {
+  const lo = [o.x - o.w/2, 0, o.z - o.d/2], hi = [o.x + o.w/2, o.h, o.z + o.d/2];
+  let t0 = 0, t1 = 1;
+  for (let i = 0; i < 3; i++) {
+    const d = b[i] - a[i];
+    if (Math.abs(d) < 1e-9) { if (a[i] < lo[i] || a[i] > hi[i]) return false; continue; }
+    let u = (lo[i] - a[i]) / d, v = (hi[i] - a[i]) / d;
+    if (u > v) [u, v] = [v, u];
+    t0 = Math.max(t0, u); t1 = Math.min(t1, v);
+    if (t0 > t1) return false;
+  }
+  return true;
+}
+const clear = (a, b) => !S.boxes.some(o => !(Math.abs(S.px - o.x) < o.w/2 && Math.abs(S.pz - o.z) < o.d/2) && segBox(a, b, o));
+const inside = (x, z, pad) => S.boxes.some(o => Math.abs(x - o.x) < o.w/2 + pad && Math.abs(z - o.z) < o.d/2 + pad);
+function cam(x, y, z) {
+  const [px, py, pz] = eye(), dx = x - px, dy = y - py, dz = z - pz, a = yaw(), b = pitch();
+  if (XR) return [XR.R, XR.U, XR.Fw].map(v => dx*v[0] + dy*v[1] + dz*v[2]);
+  const r = dx * Math.cos(a) - dz * Math.sin(a), f = dx * Math.sin(a) + dz * Math.cos(a);
+  return [r, dy * Math.cos(b) - f * Math.sin(b), f * Math.cos(b) + dy * Math.sin(b)];
+}
+const screenPt = c => XR ? [XR.cx + XR.fx * c[0] / c[2], XR.cy - XR.fy * c[1] / c[2]] : [W/2 + F * c[0] / c[2], H/2 - F * c[1] / c[2]];
+function locate(e) {
+  const c = cam(e.x, e.y, e.z), on = c[2] > 0.3;
+  const [x, y] = on ? screenPt(c) : [0, 0];
+  return {x, y, on, c, r: on ? clamp(F * 0.35 / c[2], 6, F * 0.3) : 0, dist: Math.hypot(e.x - S.px, e.z - S.pz)};
+}
+const inView = p => p.on && p.x > 0 && p.x < W && p.y > 0 && p.y < H;
+function burst(x, y, n, color) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, 6.28), v = rand(60, 360);
+    S.parts.push({x, y, vx: Math.cos(a)*v, vy: Math.sin(a)*v, life: 0.5, color});
+  }
+}
+const pop = (p, text, color) => S.pops.push({x: p.x + rand(-20, 20), y: p.y, text, color, life: 0.8});
+const log = text => { S.logs.push({text, life: 3}); if (S.logs.length > 3) S.logs.shift(); };
+
+function layout() {
+  S.boxes = [{x: 0, z: 1.5, w: 1.6, d: 0.4, h: 1.1}];
+  const kinds = [[1.5,0.4,1.1], [1.6,1,2.2], [0.3,1.8,1.8], [1.8,0.3,1.8], [0.4,1.4,1.1], [1,1,1.1]];
+  for (let n = 0; n < 300 && S.boxes.length < 8; n++) {
+    const [w, d, h] = kinds[S.boxes.length % kinds.length];
+    const o = {x: rand(-4, 4), z: rand(-4, 4), w, d, h};
+    if (Math.hypot(o.x, o.z) > 2 && !S.boxes.some(q => Math.abs(q.x-o.x) < (q.w+w)/2 + 0.7 && Math.abs(q.z-o.z) < (q.d+d)/2 + 0.7)) S.boxes.push(o);
+  }
+}
+function spawn() {
+  let x = 0, z = 0;
+  for (let n = 0; n < 100; n++) {
+    x = rand(-4.7, 4.7); z = rand(-4.7, 4.7);
+    if (S.made === 0) { x = 1.5; z = 4; }
+    if (Math.hypot(x - S.px, z - S.pz) > 3 && !inside(x, z, 0.4)) break;
+  }
+  const id = ++S.made, gun = id % 3 !== 0;
+  S.enemies.push({id, robot: gun, x, z, y: gun ? 1.3 : 1.1, sh: gun ? 54 : 36, hp: 54, atk: rand(2.5, 4), slow: 0, mark: 0, flash: 0, seed: rand(0, 9), side: id % 2 ? 1 : -1});
+}
+const remaining = () => S.enemies.length + S.total - S.made;
+function recenter() {
+  S.px = S.pz = 0; S.crouch = false; keys.stop = keys.Space = false;
+  view.dy = view.dp = view.turn = 0; gyroZero = null; view.gy = 0;
+  motion.gesture = null; motion.f = 0; motion.steps = 0; motion.last = 0; motion.streak = 0; motion.dip = false;
+  S.back = false; S.duck = false; moveLabel();
+  if (XR) XR.reset = true;
+  log('原点をリセット');
+}
+function begin() {
+  const total = +document.querySelector('input[name=size]:checked').value;
+  S = freshState('play'); S.total = total;
+  S.walk = !XR && document.querySelector('input[name=mv]:checked').value === 'walk';
+  recenter(); layout();
+  for (let i = 0; i < 4; i++) spawn();
+  S.note = camOn ? 0 : 6;
+  $('screen').style.display = 'none';
+  hud();
+}
+/* 移動：境界は10m×10m、遮蔽物はすり抜けない */
+function move(dx, dz, solid) {
+  const x = S.px + dx, z = S.pz + dz;
+  if (Math.abs(x) > HALF || Math.abs(z) > HALF) S.edgeWarn = 1;
+  const nx = clamp(x, -HALF, HALF), nz = clamp(z, -HALF, HALF);
+  if (!solid || !inside(nx, S.pz, 0.15)) S.px = nx;
+  if (!solid || !inside(S.px, nz, 0.15)) S.pz = nz;
+}
+function crouch() { if (S.mode === 'play') { if (XR) S.duck = !S.duck; else S.crouch = !S.crouch; hud(); } }
+function damageEnemy(e, amount, p) {
+  if (e.hp <= 0) return;
+  const s = Math.min(e.sh, amount); e.sh -= s; e.hp -= amount - s; e.flash = 0.1;
+  if (s > 0) pop(p, Math.round(s), '#4db8ff');
+  if (amount > s) pop(p, Math.round(amount - s), '#ff5d5d');
+  S.ult = Math.min(100, S.ult + amount * 0.15);
+  if (e.hp <= 0) kill(e, p, '撃破');
+}
+function kill(e, p, how) {
+  S.enemies.splice(S.enemies.indexOf(e), 1); S.kills++;
+  log((e.robot ? '射撃型' : '突撃型') + ' #' + e.id + ' を' + how);
+  if (inView(p)) burst(p.x, p.y, 30, '#ff7a2e');
+  sfx.boom(); buzz(60);
+  const roll = Math.random();
+  if (roll < 0.7) { S.sh = Math.min(100, S.sh + (roll < 0.2 ? 100 : 25)); log(roll < 0.2 ? 'バッテリー獲得' : 'シールドセル +25'); }
+}
+function hurt(amount, pierce) {
+  const s = pierce ? 0 : Math.min(S.sh, amount);
+  S.sh -= s; S.hp = Math.max(0, S.hp - (amount - s));
+}
+function shoot() {
+  if (S.mode !== 'play' || S.reload > 0) return;
+  if (S.ammo <= 0) { sfx.empty(); return; }
+  S.ammo--; S.flash = 0.07; S.kick = 1; sfx.shot(); buzz(25);
+  let t = null, tp = null;
+  for (const e of S.enemies) {
+    const p = locate(e);
+    if (p.on && Math.hypot(p.x - W/2, p.y - H/2) < Math.max(24, p.r) && (!t || p.dist < tp.dist)) { t = e; tp = p; }
+  }
+  /* 照準の直線が先に壁へ当たる場合も遮られる */
+  const a = yaw(), b = pitch(), o = eye(), len = tp ? Math.hypot(...tp.c) : 0;
+  const aim = [o[0] + Math.sin(a)*Math.cos(b)*len, o[1] + Math.sin(b)*len, o[2] + Math.cos(a)*Math.cos(b)*len];
+  if (t && clear(o, epos(t)) && clear(o, aim)) { S.hit = 0.15; sfx.hit(); burst(W/2, H/2, 6, '#fff3a0'); damageEnemy(t, 18, tp); }
+  else if (t) pop({x: W/2, y: H/2 - 30}, '遮蔽物', '#ccc');
+  hud();
+}
+function reload() {
+  if (S.mode !== 'play' || S.reload > 0 || S.ammo === MAG) return;
+  S.reload = RELOAD; sfx.reload(); hud();
+}
+function ability() {
+  if (S.mode !== 'play' || S.cd > 0) return;
+  S.cd = 12; S.scan = 1; tone('sine', 200, 1600, 0.6, 0.35);
+  for (const e of S.enemies) {
+    e.slow = 5; e.mark = 5;
+    const s = Math.min(e.sh, 25), p = locate(e); e.sh -= s;
+    if (s && inView(p)) pop(p, s, '#4db8ff');
+  }
+  log('EMPパルス発動'); hud();
+}
+function ultimate() {
+  if (S.mode !== 'play' || S.ult < 100 || S.strike > 0) return;
+  if (!S.enemies.some(e => inView(locate(e)))) { log('画面内に敵がいません'); return; }
+  S.ult = 0; S.strike = 0.8; tone('sawtooth', 1200, 100, 0.8, 0.3); log('オービタルストライク要請'); hud();
+}
+function impact() {
+  for (const e of [...S.enemies]) {
+    const p = locate(e);
+    if (!inView(p)) continue;
+    burst(p.x, p.y, 40, '#ffd45e'); S.blasts.push({x: p.x, y: p.y, life: 0.6});
+    damageEnemy(e, 100, p);
+  }
+  S.ult = 0; S.flash = 0.2; sfx.boom(); buzz([100, 50, 200]);
+}
+function end(win) {
+  S.mode = 'over';
+  for (const k in keys) keys[k] = false;
+  $('title').textContent = win ? 'CHAMPION' : 'ゲームオーバー';
+  $('msg').textContent = 'キル数 ' + S.kills + ' ／ 生存時間 ' + Math.floor(S.t) + '秒';
+  $('start').textContent = 'リスタート'; $('start').disabled = false;
+  $('camnote').textContent = camNote; $('screen').style.display = 'flex';
+}
+function hud() {
+  $('left').textContent = '残り敵 ' + remaining();
+  $('ring').textContent = S.t < 15 ? '収縮まで ' + Math.ceil(15 - S.t) + '秒' : 'リング収縮中';
+  $('kills').textContent = 'キル ' + S.kills;
+  $('shtext').textContent = 'シールド ' + Math.ceil(S.sh) + ' ／ HP ' + Math.ceil(S.hp);
+  $('sh').style.width = S.sh + '%'; $('hp').style.width = S.hp + '%';
+  $('hp').style.background = S.hp > 35 ? '#fff' : '#ff4d5e';
+  $('ammo').textContent = S.reload > 0 ? '装填中' : S.ammo + ' / ' + MAG;
+  $('crouch').textContent = S.crouch ? '立つ' : 'しゃがむ';
+  gauge('q', 'EMP', 100 - S.cd / 12 * 100); gauge('z', '砲撃', S.ult);
+}
+function gauge(id, name, pct) {
+  const v = Math.floor(pct), b = $(id);
+  b.textContent = name + ' ' + (v >= 100 ? 'OK' : v + '%');
+  b.style.background = 'linear-gradient(to top,' + (v >= 100 ? '#ffb52e' : '#7a5bd6') + ' ' + v + '%,#26304a ' + v + '%)';
+}
+function update(dt) {
+  for (const k of ['flash','kick','hurt','hit','note','scan','edgeWarn']) S[k] = Math.max(0, S[k] - dt * (k === 'kick' ? 6 : 1));
+  for (const n of ['parts','pops','logs','blasts','shots']) { for (const p of S[n]) p.life -= dt; S[n] = S[n].filter(p => p.life > 0); }
+  for (const p of S.parts) { p.x += p.vx*dt; p.y += p.vy*dt; }
+  for (const p of S.pops) p.y -= 50 * dt;
+  if (S.mode !== 'play') return;
+  S.t += dt; S.cd = Math.max(0, S.cd - dt);
+  if (S.strike <= 0) S.ult = Math.min(100, S.ult + dt * 1.5);
+  if (S.reload > 0) { S.reload -= dt; if (S.reload <= 0) { S.reload = 0; S.ammo = MAG; } }
+  view.turn += S.edge * 1.8 * dt;
+  if (XR) {
+    /* 位置はxrApplyで反映済み */
+  } else if (S.walk) {
+    const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+    if (f) move(Math.sin(yaw()) * f * 2 * dt, Math.cos(yaw()) * f * 2 * dt, true);
+  } else if (!keys.stop && !keys.Space) {
+    const v = (S.crouch ? 0.4 : 0.8) * dt;
+    move(Math.sin(yaw()) * v, Math.cos(yaw()) * v, true);
+  }
+  const k = clamp((S.t - 15) / 90, 0, 1);
+  S.cx = S.tx * k; S.cz = S.tz * k; S.r = 7.2 - 5 * k;
+  S.out = Math.hypot(S.px - S.cx, S.pz - S.cz) > S.r;
+  if (S.out) hurt((3 + 4 * k) * dt, true);
+  S.spawnT -= dt;
+  if (S.made < S.total && S.enemies.length < 4 && S.spawnT <= 0) { spawn(); S.spawnT = 3; }
+  let seen = 0;
+  for (const e of [...S.enemies]) {
+    e.flash = Math.max(0, e.flash - dt); e.slow = Math.max(0, e.slow - dt); e.mark = Math.max(0, e.mark - dt);
+    const rate = e.slow > 0 ? 0.3 : 1, outRing = Math.hypot(e.x - S.cx, e.z - S.cz) > S.r;
+    if (outRing) { e.hp -= 5 * dt; if (e.hp <= 0) { kill(e, locate(e), 'リングが撃破'); continue; } }
+    const see = clear(epos(e), eye()), dx = S.px - e.x, dz = S.pz - e.z, d = Math.hypot(dx, dz) || 1;
+    if (see) seen++;
+    let mx = 0, mz = 0;
+    if (outRing) { mx = S.cx - e.x; mz = S.cz - e.z; }
+    else if (d > (e.robot ? 3.5 : 0.9)) { mx = dx; mz = dz; }
+    else if (!see) { mx = dz * e.side; mz = -dx * e.side; }
+    const m = Math.hypot(mx, mz);
+    if (m > 0.05) {
+      const v = (e.robot ? 0.5 : 0.9) * rate * dt, ux = mx / m * v, uz = mz / m * v;
+      for (const [a, b] of [[ux, uz], [-uz * e.side, ux * e.side], [uz * e.side, -ux * e.side]]) {
+        const x = clamp(e.x + a, -HALF, HALF), z = clamp(e.z + b, -HALF, HALF);
+        if (!inside(x, z, 0.3)) { e.x = x; e.z = z; break; }
+      }
+    }
+    if (see && (e.robot || d < 1.3)) {
+      e.atk -= dt * rate;
+      if (e.atk <= 0) {
+        e.atk = e.robot ? rand(3, 4.5) : 1.8;
+        const p = locate(e);
+        if (e.robot) { if (inView(p)) S.shots.push({x: p.x, y: p.y, life: 0.15}); tone('square', 500, 100, 0.12, 0.15); }
+        if (!e.robot || Math.random() < 0.7) { hurt(e.robot ? 8 : 12); S.hurt = 0.35; sfx.hurt(); buzz([60, 30, 60]); }
+      }
+    } else e.atk = Math.max(e.atk, 0.8);
+  }
+  S.seen = seen;
+  if (S.strike > 0) { S.strike -= dt; if (S.strike <= 0) impact(); }
+  hud();
+  if (S.hp <= 0) end(false); else if (!remaining()) end(true);
+}
+
+/* 描画 */
+function line(x1, y1, x2, y2) { g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); }
+function circle(x, y, r, color) { g.fillStyle = color; g.beginPath(); g.arc(x, y, r, 0, 6.284); g.fill(); }
+/* 近い面で切り取ってから投影する */
+function poly(pts, fill, stroke) {
+  const c = pts.map(p => cam(...p)), out = [], N = 0.1;
+  c.forEach((a, i) => {
+    const b = c[(i + 1) % c.length];
+    if (a[2] > N) out.push(a);
+    if ((a[2] > N) !== (b[2] > N)) { const t = (N - a[2]) / (b[2] - a[2]); out.push([a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t, N]); }
+  });
+  if (out.length < 2) return;
+  g.beginPath();
+  out.forEach((p, i) => { const s = screenPt(p); if (i) g.lineTo(s[0], s[1]); else g.moveTo(s[0], s[1]); });
+  g.closePath();
+  if (fill) { g.fillStyle = fill; g.fill(); }
+  g.strokeStyle = stroke; g.lineWidth = 2; g.stroke();
+}
+function box(o) {
+  const x0 = o.x - o.w/2, x1 = o.x + o.w/2, z0 = o.z - o.d/2, z1 = o.z + o.d/2, h = o.h, [px, py, pz] = eye();
+  const col = h > 2 ? '#8a4b2d' : h > 1.5 ? '#4a5570' : '#6b6a35';
+  const face = (a, b, c, d) => poly([a, b, c, d], col + 'e6', '#ffd98a');
+  if (pz < z0) face([x0,0,z0], [x1,0,z0], [x1,h,z0], [x0,h,z0]);
+  if (pz > z1) face([x0,0,z1], [x1,0,z1], [x1,h,z1], [x0,h,z1]);
+  if (px < x0) face([x0,0,z0], [x0,0,z1], [x0,h,z1], [x0,h,z0]);
+  if (px > x1) face([x1,0,z0], [x1,0,z1], [x1,h,z1], [x1,h,z0]);
+  if (py > h) face([x0,h,z0], [x1,h,z0], [x1,h,z1], [x0,h,z1]);
+}
+function background() {
+  if (XR || (camOn && video.videoWidth)) g.clearRect(0, 0, W, H);
+  else { g.fillStyle = '#061224'; g.fillRect(0, 0, W, H); }
+  for (let i = -HALF; i <= HALF; i++) {
+    const c = Math.abs(i) === HALF ? '#ffb52e' : '#1d8fd1aa';
+    for (let j = -HALF; j < HALF; j++) { poly([[i,0,j], [i,0,j+1]], null, c); poly([[j,0,i], [j+1,0,i]], null, c); }
+  }
+}
+function enemy(e, p, now) {
+  const r = p.r, col = e.flash > 0 ? '#fff' : (e.robot ? '#c04cff' : '#ff4d5e');
+  g.save(); g.translate(p.x, p.y); g.scale(r, r);
+  g.lineWidth = 0.12; g.strokeStyle = '#eaf6ff';
+  if (e.robot) {
+    g.fillStyle = col; g.fillRect(-0.55, -0.9, 1.1, 0.65); g.fillRect(-0.7, -0.15, 1.4, 0.9); g.strokeRect(-0.55, -0.9, 1.1, 0.65);
+    g.fillStyle = '#4dffb0'; g.fillRect(-0.3 + Math.sin(now * 4) * 0.2, -0.68, 0.2, 0.16);
+  } else {
+    line(-0.9, -0.45, 0.9, 0.45); line(-0.9, 0.45, 0.9, -0.45);
+    for (const x of [-0.9, 0.9]) for (const y of [-0.45, 0.45]) line(x - 0.3, y, x + 0.3, y);
+    circle(0, 0, 0.55, col); circle(0, 0, 0.2, '#ffe14d');
+  }
+  g.restore();
+  const w = Math.max(36, r * 2), top = p.y - r - 16;
+  g.fillStyle = '#4db8ff'; g.fillRect(p.x - w/2, top, w * e.sh / 54, 4);
+  g.fillStyle = '#fff'; g.fillRect(p.x - w/2, top + 5, w * Math.max(0, e.hp) / 54, 4);
+  if (e.atk < 0.7) { g.fillStyle = '#ffe14d'; g.font = 'bold 28px sans-serif'; g.textAlign = 'center'; g.fillText('!', p.x, top - 6); }
+}
+function radar() {
+  const rr = Math.min(60, W * 0.16), ox = W - rr - 12, oy = $('top').offsetHeight + rr + 6, a = yaw(), k = rr / 7.2;
+  g.save(); circle(ox, oy, rr, '#000b'); g.beginPath(); g.arc(ox, oy, rr, 0, 6.284); g.clip();
+  g.translate(ox, oy); g.rotate(-a); g.scale(k, -k);
+  g.lineWidth = 1.5 / k; g.strokeStyle = '#789'; g.strokeRect(-HALF, -HALF, 10, 10);
+  g.fillStyle = '#b9a96a';
+  for (const o of S.boxes) g.fillRect(o.x - o.w/2, o.z - o.d/2, o.w, o.d);
+  g.strokeStyle = '#ffb52e'; g.beginPath(); g.arc(S.cx, S.cz, S.r, 0, 6.284); g.stroke();
+  for (const e of S.enemies) circle(e.x, e.z, (e.mark > 0 ? 4 : 2.5) / k, '#ff4d5e');
+  circle(S.px, S.pz, 4 / k, '#4dffb0');
+  g.strokeStyle = '#4dffb0'; line(S.px, S.pz, S.px + Math.sin(a) * 1.8, S.pz + Math.cos(a) * 1.8);
+  g.restore();
+  g.fillStyle = '#fff'; g.font = '11px sans-serif'; g.textAlign = 'center';
+  g.fillText('x ' + S.px.toFixed(1) + '  z ' + S.pz.toFixed(1), ox, oy + rr + 12);
+  if (S.walk) g.fillText(motion.seen ? '歩数 ' + motion.steps : '歩行センサーなし', ox, oy + rr + 26);
+}
+function arrow(ang, color) {
+  const R = Math.min(W, H) * 0.38;
+  g.save(); g.translate(W/2 + Math.cos(ang)*R, H/2 + Math.sin(ang)*R); g.rotate(ang);
+  g.fillStyle = color; g.beginPath(); g.moveTo(16, 0); g.lineTo(-8, -10); g.lineTo(-8, 10); g.fill(); g.restore();
+}
+function draw(now) {
+  background();
+  const play = S.mode === 'play', [px, , pz] = eye();
+  const items = S.boxes.map(o => ({o, d: Math.hypot(clamp(px, o.x-o.w/2, o.x+o.w/2) - px, clamp(pz, o.z-o.d/2, o.z+o.d/2) - pz)}))
+    .concat(S.enemies.map(e => ({e, d: Math.hypot(e.x - px, e.z - pz)}))).sort((a, b) => b.d - a.d);
+  for (const it of items) {
+    if (it.o) box(it.o);
+    else { const p = locate(it.e); if (p.on) enemy(it.e, p, now); }
+  }
+  for (const e of S.enemies) {
+    const p = locate(e);
+    if (e.mark > 0 && inView(p)) { g.strokeStyle = '#ffe14d'; g.lineWidth = 3; g.strokeRect(p.x - p.r*1.2, p.y - p.r*1.2, p.r*2.4, p.r*2.4); }
+    if (!inView(p)) arrow(Math.atan2(-p.c[1], p.c[0]), '#ff4d5e');
+  }
+  for (const s of S.shots) { g.strokeStyle = '#ff6ad5'; g.lineWidth = 4; line(s.x, s.y, W/2, H); }
+  for (const b of S.blasts) circle(b.x, b.y, 140 * (0.7 - b.life), 'rgba(255,150,40,' + b.life + ')');
+  for (const p of S.parts) { g.fillStyle = p.color; g.fillRect(p.x - 3, p.y - 3, 6, 6); }
+  const cx = W/2, cy = H/2, r = 18 + S.kick * 14;
+  if (S.flash > 0) { g.fillStyle = 'rgba(255,230,150,.25)'; g.fillRect(0, 0, W, H); }
+  if (S.scan > 0) { g.strokeStyle = 'rgba(77,255,240,' + S.scan + ')'; g.lineWidth = 10; g.beginPath(); g.arc(cx, cy, (1 - S.scan) * Math.hypot(W, H) * 0.6, 0, 6.284); g.stroke(); }
+  g.strokeStyle = S.hit > 0 ? '#ff4d5e' : '#4dffb0'; g.lineWidth = 2;
+  g.beginPath(); g.arc(cx, cy, r, 0, 6.284); g.stroke();
+  for (const [x, y] of [[1,0],[-1,0],[0,1],[0,-1]]) line(cx + x*(r-6), cy + y*(r-6), cx + x*(r+10), cy + y*(r+10));
+  if (S.hurt > 0) { g.fillStyle = 'rgba(255,0,40,' + S.hurt + ')'; g.fillRect(0, 0, W, H); }
+  g.textAlign = 'center';
+  for (const p of S.pops) { g.font = 'bold 22px sans-serif'; g.fillStyle = p.color; g.fillText(p.text, p.x, p.y); }
+  g.textAlign = 'left'; g.font = '13px sans-serif'; g.fillStyle = '#fff';
+  S.logs.forEach((l, i) => g.fillText(l.text, 12, $('top').offsetHeight + 16 + i * 18));
+  if (!play) return;
+  g.textAlign = 'center'; g.font = 'bold 18px sans-serif';
+  if (S.enemies.length && !S.seen) { g.strokeStyle = '#4db8ff'; g.lineWidth = 12; g.strokeRect(0, 0, W, H); g.fillStyle = '#7fd0ff'; g.fillText('COVERED（遮蔽中）', cx, cy + 60); }
+  else if (S.seen < S.enemies.length) { g.fillStyle = '#7fd0ff'; g.fillText('一部遮蔽 ' + (S.enemies.length - S.seen) + ' / ' + S.enemies.length, cx, cy + 60); }
+  g.fillStyle = '#ffb52e';
+  if (S.crouch) g.fillText('CROUCH', cx, cy + 85);
+  if (S.edgeWarn > 0) g.fillText('10mエリアの端です', cx, H * 0.34);
+  if (S.out) { g.fillText('リング外！中へ移動せよ', cx, H * 0.29); arrow(wrap(Math.atan2(S.cx - S.px, S.cz - S.pz) - yaw()) - Math.PI/2, '#ffb52e'); }
+  if (XR && XR.lost) g.fillText('位置を追跡中…床や周りを映してください', cx, H * 0.4);
+  if (S.ammo === 0 && !S.reload) g.fillText('弾切れ！リロード', cx, cy - 55);
+  if (S.note > 0 && camNote) {
+    g.font = '13px sans-serif'; const n = Math.floor((W - 32) / 13);
+    for (let i = 0; i * n < camNote.length; i++) g.fillText(camNote.slice(i*n, (i+1)*n), cx, H * 0.68 + i*18);
+  }
+  radar();
+}
+
+/* スマホの上げ下げでしゃがみを推定 */
+const motion = {f: 0, t: 0, gesture: null, steps: 0, last: 0, streak: 0, dip: false, seen: false};
+function moveLabel() {
+  const b = $('stop');
+  b.style.display = XR ? 'none' : '';
+  b.textContent = !S.walk ? '止まる（押している間）' : S.back ? '歩き：後ろ向き' : '歩き：前向き';
+  b.classList.toggle('held', S.walk && S.back);
+}
+/* 上下の揺れで歩数を数える。2歩目で歩行と確定 */
+function detectStep(v, now) {
+  if (v < -0.35) motion.dip = true;
+  if (!(v > 0.6 && motion.dip && now - motion.last > 0.3)) return;
+  const gap = now - motion.last; motion.last = now; motion.dip = false;
+  motion.streak = gap < 1.1 ? motion.streak + 1 : 0;
+  if (!motion.streak) return;
+  if (motion.gesture) motion.gesture.walk = true;
+  const n = motion.streak === 1 ? 2 : 1, d = (S.back ? -0.6 : 0.6) * n;
+  motion.steps += n; move(Math.sin(yaw()) * d, Math.cos(yaw()) * d, false);
+}
+function onMotion(ev) {
+  const a = ev.acceleration, ag = ev.accelerationIncludingGravity;
+  if (XR || S.mode !== 'play' || !a || !ag || a.x == null || ag.x == null) return;
+  const now = ev.timeStamp / 1000, dt = clamp(now - motion.t, 0, 0.05); motion.t = now;
+  const gx = ag.x - a.x, gy = ag.y - a.y, gz = ag.z - a.z;
+  let v = (a.x*gx + a.y*gy + a.z*gz) / (Math.hypot(gx, gy, gz) || 1);
+  motion.f += (v - motion.f) * 0.5; v = motion.f;
+  if (Math.abs(v) < 0.2) v = 0; /* デッドゾーン */
+  motion.seen = true;
+  if (S.walk) detectStep(v, now);
+  let q = motion.gesture;
+  if (!q && Math.abs(v) > 0.8) q = motion.gesture = {v: 0, d: 0, t: 0, quiet: 0, walk: false};
+  if (!q) return;
+  q.v = (q.v + v * dt) * (1 - 0.5 * dt); q.d += q.v * dt; q.t += dt; q.quiet = v === 0 ? q.quiet + dt : 0;
+  if (q.quiet > 0.25 || q.t > 1.5) {
+    if (!q.walk && Math.abs(q.d) > 0.2) S.crouch = q.d < 0;
+    motion.gesture = null;
+  }
+}
+
+/* センサー・カメラ */
+function onOrient(ev) {
+  if (XR || ev.alpha == null || ev.beta == null || ev.gamma == null) return;
+  const k = Math.PI / 180, a = ev.alpha*k, b = ev.beta*k, c = ev.gamma*k;
+  const x = -Math.cos(a)*Math.sin(c) - Math.sin(a)*Math.sin(b)*Math.cos(c);
+  const y = -Math.sin(a)*Math.sin(c) + Math.cos(a)*Math.sin(b)*Math.cos(c);
+  const z = -Math.cos(b)*Math.cos(c);
+  const raw = Math.atan2(x, y);
+  if (gyroZero === null) gyroZero = raw;
+  gyroOn = true;
+  view.gy = wrap(raw - gyroZero);
+  view.gp = Math.asin(Math.max(-1, Math.min(1, z)));
+}
+async function askGyro() {
+  const D = window.DeviceOrientationEvent;
+  if (!D) return;
+  if (typeof D.requestPermission === 'function' && await D.requestPermission() !== 'granted') return;
+  window.addEventListener('deviceorientation', onOrient);
+}
+let camNote = '';
+function camReason(err) {
+  if (!window.isSecureContext || !navigator.mediaDevices) return 'このページの開き方ではカメラを使えません。https:// で始まるURLから開いてください（今は ' + location.protocol + '）。';
+  if (err.name === 'NotAllowedError') return 'カメラを使えません。SafariかChromeで開いて許可してください（Claudeアプリ内では使えません）。';
+  if (err.name === 'NotReadableError') return '他のアプリがカメラを使用中です。閉じてからリスタートしてください。';
+  return 'カメラを起動できませんでした（' + err.name + '）。';
+}
+function camFail(err) {
+  camOn = false; video.style.display = 'none';
+  camNote = camReason(err);
+  $('camnote').textContent = camNote;
+  S.note = 6;
+}
+async function askMotion() {
+  const D = window.DeviceMotionEvent;
+  if (!D) return;
+  if (typeof D.requestPermission === 'function' && await D.requestPermission() !== 'granted') return;
+  window.addEventListener('devicemotion', onMotion);
+}
+async function askCamera() {
+  if (camOn) return;
+  const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: 'environment'}}, audio: false});
+  video.srcObject = stream; video.style.display = 'block';
+  await video.play();
+  camOn = true; camNote = '';
+}
+let asked = false;
+if (navigator.xr) navigator.xr.isSessionSupported('immersive-ar').then(ok => {
+  if (!ok) return;
+  const r = document.querySelector('input[value=xr]'); r.disabled = false; r.checked = true;
+}).catch(() => {});
+$('start').addEventListener('click', async () => {
+  $('start').disabled = true;
+  const useXR = document.querySelector('input[value=xr]').checked;
+  try {
+    const A = window.AudioContext || window.webkitAudioContext;
+    if (!audio && A) audio = new A();
+    if (audio) audio.resume().catch(() => {});
+  } catch (e) {}
+  $('start').textContent = '準備中…';
+  if (useXR) {
+    try { if (!XR) await startXR(); begin(); }
+    catch (e) {
+      $('camnote').textContent = 'AR追跡を開始できませんでした（' + e.name + '）。ChromeでHTTPSのURLを直接開くか、他の移動方式を選んでください。';
+      $('start').textContent = 'ゲーム開始'; $('start').disabled = false;
+    }
+    return;
+  }
+  const jobs = [];
+  if (!asked) { asked = true; jobs.push(askGyro().catch(() => {}), askMotion().catch(() => {})); }
+  jobs.push(askCamera().catch(camFail));
+  // iOSはタップ直後でないと許可を出せないため、待たずに続けて呼ぶ
+  await Promise.race([Promise.all(jobs), new Promise(res => setTimeout(res, 8000))]);
+  begin();
+});
+
+/* 操作 */
+let touch = null;
+cv.addEventListener('pointerdown', ev => {
+  if (ev.pointerType === 'mouse') { if (ev.button === 0) shoot(); return; }
+  touch = {id: ev.pointerId, x: ev.clientX, y: ev.clientY, moved: 0};
+});
+cv.addEventListener('pointermove', ev => {
+  if (S.mode !== 'play') return;
+  if (ev.pointerType === 'mouse') {
+    if (!gyroOn) {
+      const m = ev.clientX / W - 0.5;
+      view.dy = m * 3; view.dp = -(ev.clientY / H - 0.5) * 1.4;
+      S.edge = Math.abs(m) > 0.42 ? Math.sign(m) : 0;
+    }
+  } else if (touch && ev.pointerId === touch.id) {
+    const dx = ev.clientX - touch.x, dy = ev.clientY - touch.y;
+    touch.x = ev.clientX; touch.y = ev.clientY; touch.moved += Math.hypot(dx, dy);
+    view.dy -= dx / F; view.dp += dy / F;
+  }
+});
+cv.addEventListener('pointerup', ev => {
+  if (touch && ev.pointerId === touch.id) { if (touch.moved < 14) shoot(); touch = null; }
+});
+cv.addEventListener('pointercancel', () => { touch = null; });
+$('reload').addEventListener('click', reload);
+window.addEventListener('keydown', ev => {
+  keys[ev.code] = true;
+  if (ev.code === 'Space' || ev.ctrlKey) ev.preventDefault();
+  if (ev.repeat) return;
+  if (ev.code === 'KeyC') crouch();
+  if (ev.key === 'Control') { S.crouch = true; }
+  if (ev.code === 'KeyR') reload();
+  if (ev.code === 'KeyQ') ability();
+  if (ev.code === 'KeyZ' || ev.code === 'KeyX') ultimate();
+});
+window.addEventListener('keyup', ev => { keys[ev.code] = false; if (ev.key === 'Control') S.crouch = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+document.addEventListener('mouseleave', () => { S.edge = 0; });
+$('q').addEventListener('pointerdown', ability);
+$('z').addEventListener('pointerdown', ultimate);
+$('crouch').addEventListener('pointerdown', crouch);
+$('stop').addEventListener('pointerdown', ev => {
+  if (S.walk) { S.back = !S.back; moveLabel(); return; }
+  $('stop').setPointerCapture(ev.pointerId); keys.stop = true; $('stop').classList.add('held');
+});
+for (const t of ['pointerup','pointercancel','lostpointercapture']) $('stop').addEventListener(t, () => { keys.stop = false; if (!S.walk) $('stop').classList.remove('held'); });
+$('home').addEventListener('click', () => { if (S.mode === 'play') recenter(); });
+window.addEventListener('contextmenu', ev => ev.preventDefault());
+window.addEventListener('resize', resize);
+
+let last = 0;
+function loop(ms) {
+  const dt = Math.min(0.05, (ms - last) / 1000 || 0);
+  last = ms;
+  if (!XR) { update(dt); draw(ms / 1000); }
+  requestAnimationFrame(loop);
+}
+resize(); hud(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
